@@ -82,7 +82,11 @@ async function refresh() {
   document.getElementById('blocked').textContent = blocked;
   document.getElementById('rows').innerHTML = rows || '<tr><td colspan="5">No events yet. Click "Simulate Agent Collision" above!</td></tr>';
 }
-refresh(); setInterval(refresh, 1000);
+(async () => {
+  const r = await fetch('/events'); const d = await r.json();
+  if (!Array.isArray(d) || d.length === 0) { await simulate(); } else { await refresh(); }
+  setInterval(refresh, 1000);
+})();
 </script>
 </body></html>"""
 
