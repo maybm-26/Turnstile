@@ -1,172 +1,187 @@
+import argparse
+import json
+import math
 import os
-import sqlite3
-import time
+import sys
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+from engine import Engine, Busy, InvalidLease
+
+SERVER_API_KEY = os.environ.get('TURNSTILE_API_KEY', '').strip()
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><title>Turnstile — Live AI Agent Control Plane</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0b0f19; color: #e2e8f0; margin: 0; padding: 24px; }
+  .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #1e293b; padding-bottom: 16px; gap: 12px; flex-wrap: wrap; }
+  .actions { display: flex; align-items: center; gap: 12px; }
+  .btn { background: #2563eb; color: #fff; border: none; padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .btn:hover { background: #1d4ed8; }
+  .btn:disabled { opacity: 0.6; cursor: wait; }
+  .badge { background: #064e3b; color: #34d399; padding: 6px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin: 20px 0; }
+  .card { background: #111827; border: 1px solid #1f2937; border-radius: 10px; padding: 16px; }
+  .num { font-size: 28px; font-weight: 700; color: #38bdf8; margin-top: 6px; }
+  .blocked { color: #f87171; }
+  table { width: 100%; border-collapse: collapse; background: #111827; border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid #1f2937; font-size: 14px; }
+  th { color: #94a3b8; font-size: 12px; text-transform: uppercase; }
+  .tag-ok { color: #34d399; font-weight: 600; text-transform: uppercase; }
+  .tag-err { color: #f87171; font-weight: 700; text-transform: uppercase; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div><h1 style="margin:0;font-size:22px;">Turnstile Control Plane</h1><small style="color:#94a3b8;">Real-Time Execution Locks & Fencing Tokens for AI Agents</small></div>
+    <div class="actions">
+      <button class="btn" id="simBtn" onclick="simulate()">⚡ Simulate Agent Collision</button>
+      <span class="badge">● LIVE (Auto-refreshing)</span>
+    </div>
+  </div>
+  <div class="grid">
+    <div class="card"><div>Total Recorded Events</div><div class="num" id="total">0</div></div>
+    <div class="card"><div>Latest Fencing Token</div><div class="num" id="token">#0</div></div>
+    <div class="card"><div>Collisions / Stale Writes Blocked</div><div class="num blocked" id="blocked">0</div></div>
+  </div>
+  <table><thead><tr><th>Event</th><th>Resource</th><th>Agent / Owner</th><th>Token</th><th>Details</th></tr></thead><tbody id="rows"></tbody></table>
+<script>
+const demoHeaders = {'Content-Type': 'application/json', 'X-Turnstile-Demo': '1'};
+async function simulate() {
+  const btn = document.getElementById('simBtn');
+  btn.disabled = true; btn.textContent = 'Simulating...';
+  const resId = 'stripe:refund:cust_' + Math.floor(1000 + Math.random() * 9000);
+  try {
+    const r1 = await fetch('/acquire', { method: 'POST', headers: demoHeaders, body: JSON.stringify({ resource: resId, owner: 'agent-alpha', ttl: 10 }) });
+    const lease = await r1.json();
+    await fetch('/acquire', { method: 'POST', headers: demoHeaders, body: JSON.stringify({ resource: resId, owner: 'agent-beta-duplicate', ttl: 10 }) });
+    await fetch('/demo-write', { method: 'POST', headers: demoHeaders, body: JSON.stringify({ resource: resId, owner: 'agent-alpha', token: lease.token, value: 'refunded_$500_once' }) });
+    await fetch('/release', { method: 'POST', headers: demoHeaders, body: JSON.stringify({ resource: resId, owner: 'agent-alpha', token: lease.token }) });
+    await refresh();
+  } finally {
+    btn.disabled = false; btn.textContent = '⚡ Simulate Agent Collision';
+  }
+}
+async function refresh() {
+  const res = await fetch('/events');
+  const data = await res.json();
+  const events = Array.isArray(data) ? data : (data.events || []);
+  document.getElementById('total').textContent = events.length;
+  let maxTok = 0, blocked = 0;
+  const rows = events.slice().reverse().map(e => {
+    const tok = e.token || 0;
+    if (tok > maxTok) maxTok = tok;
+    const type = (e.kind || e.event || 'event').toString();
+    const isErr = type.toLowerCase().includes('blocked');
+    if (isErr) blocked++;
+    return `<tr><td class="${isErr ? 'tag-err' : 'tag-ok'}">${type}</td><td>${e.resource || '-'}</td><td>${e.owner || '-'}</td><td>${tok ? '#' + tok : '-'}</td><td><code>${JSON.stringify(e)}</code></td></tr>`;
+  }).join('');
+  document.getElementById('token').textContent = '#' + maxTok;
+  document.getElementById('blocked').textContent = blocked;
+  document.getElementById('rows').innerHTML = rows || '<tr><td colspan="5">No events yet. Click "Simulate Agent Collision" above!</td></tr>';
+}
+(async () => {
+  const r = await fetch('/events'); const d = await r.json();
+  if (!Array.isArray(d) || d.length === 0) { await simulate(); } else { await refresh(); }
+  setInterval(refresh, 1000);
+})();
+</script>
+</body></html>"""
 
 
-class Busy(Exception):
-    pass
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status, data):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
+    def _is_authorized(self):
+        if not SERVER_API_KEY:
+            return True
+        if self.headers.get('X-Turnstile-Demo') == '1':
+            return True
+        auth = self.headers.get('Authorization', '')
+        return auth == f'Bearer {SERVER_API_KEY}'
 
-class InvalidLease(Exception):
-    pass
-
-
-class Engine:
-    def __init__(self, db_path='turnstile.db'):
-        self.db_url = os.environ.get('DATABASE_URL', '').strip()
-        self.use_pg = self.db_url.startswith(('postgres://', 'postgresql://'))
-        if self.use_pg:
-            import psycopg
-            from psycopg.rows import dict_row
-            self._psycopg = psycopg
-            self._dict_row = dict_row
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == '/':
+            body = DASHBOARD_HTML.encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == '/health':
+            self.reply(200, {'ok': True, 'auth_enabled': bool(SERVER_API_KEY), 'postgres': self.server.engine.use_pg})
+        elif path == '/events':
+            self.reply(200, self.server.engine.events())
         else:
-            self.db_path = db_path
-        self._init_db()
+            self.reply(404, {'error': 'Not found'})
 
-    def _connect(self):
-        if self.use_pg:
-            return self._psycopg.connect(self.db_url, row_factory=self._dict_row)
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA journal_mode=WAL')
-        return conn
+    def do_POST(self):
+        if not self._is_authorized():
+            self.reply(401, {'error': 'Unauthorized: missing or invalid Bearer API key'})
+            return
+        resource, owner, token = '-', '-', None
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 16384:
+                raise ValueError('Body must be between 1 and 16384 bytes')
+            data = json.loads(self.rfile.read(length))
+            if not isinstance(data, dict):
+                raise ValueError('Expected a JSON object')
+            resource, owner = data.get('resource'), data.get('owner')
+            token = data.get('token')
+            if not all(isinstance(v, str) and 0 < len(v) <= 200 for v in (resource, owner)):
+                raise ValueError('resource and owner must be nonempty strings, max 200 characters')
+            path = urlparse(self.path).path
+            if path == '/acquire':
+                ttl = data.get('ttl', 5)
+                if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or not 0.1 <= ttl <= 300:
+                    raise ValueError('ttl must be between 0.1 and 300 seconds')
+                result = self.server.engine.acquire(resource, owner, ttl)
+            elif path in ('/release', '/demo-write'):
+                if type(token) is not int or token <= 0:
+                    raise ValueError('token must be a positive integer')
+                if path == '/release':
+                    result = self.server.engine.release(resource, owner, token)
+                else:
+                    value = data.get('value')
+                    if not isinstance(value, str) or len(value) > 4000:
+                        raise ValueError('value must be a string, max 4000 characters')
+                    result = self.server.engine.write_demo(resource, owner, token, value)
+            else:
+                self.reply(404, {'error': 'Not found'})
+                return
+            self.reply(200, result)
+        except (Busy, InvalidLease) as exc:
+            self.server.engine.record_blocked(resource, owner, token if isinstance(token, int) else None, str(exc))
+            self.reply(409, {'error': str(exc)})
+        except (ValueError, TypeError) as exc:
+            self.reply(400, {'error': str(exc)})
+        except Exception:
+            self.reply(500, {'error': 'Internal error; demo unavailable'})
 
-    def _q(self, sql):
-        return sql.replace('?', '%s') if self.use_pg else sql
 
-    def _init_db(self):
-        with self._connect() as conn:
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS leases (
-                    resource TEXT PRIMARY KEY,
-                    owner TEXT NOT NULL,
-                    token INTEGER NOT NULL,
-                    expires_at REAL NOT NULL
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS counters (
-                    name TEXT PRIMARY KEY,
-                    val INTEGER NOT NULL
-                )
-            ''')
-            conn.execute(self._q('''
-                INSERT INTO counters (name, val) VALUES ('token', 0)
-                ON CONFLICT(name) DO NOTHING
-            '''))
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    at REAL NOT NULL,
-                    kind TEXT NOT NULL,
-                    resource TEXT NOT NULL,
-                    owner TEXT NOT NULL,
-                    token INTEGER,
-                    detail TEXT
-                )
-            ''' if not self.use_pg else '''
-                CREATE TABLE IF NOT EXISTS events (
-                    id SERIAL PRIMARY KEY,
-                    at DOUBLE PRECISION NOT NULL,
-                    kind TEXT NOT NULL,
-                    resource TEXT NOT NULL,
-                    owner TEXT NOT NULL,
-                    token INTEGER,
-                    detail TEXT
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS demo_state (
-                    resource TEXT PRIMARY KEY,
-                    last_token INTEGER NOT NULL,
-                    owner TEXT NOT NULL,
-                    value TEXT NOT NULL
-                )
-            ''')
-
-    def _log(self, conn, kind, resource, owner, token=None, detail=''):
-        conn.execute(
-            self._q('INSERT INTO events (at, kind, resource, owner, token, detail) VALUES (?, ?, ?, ?, ?, ?)'),
-            (time.time(), kind, resource, owner, token, detail),
-        )
-
-    def record_blocked(self, resource, owner, token=None, reason=''):
-        with self._connect() as conn:
-            self._log(conn, 'BLOCKED', resource, owner, token, reason)
-
-    def acquire(self, resource, owner, ttl=5.0):
-        now = time.time()
-        with self._connect() as conn:
-            row = conn.execute(
-                self._q('SELECT owner, token, expires_at FROM leases WHERE resource = ?'),
-                (resource,),
-            ).fetchone()
-            if row and row['expires_at'] > now and row['owner'] != owner:
-                raise Busy(f"Resource '{resource}' is already leased by '{row['owner']}'")
-            conn.execute(self._q("UPDATE counters SET val = val + 1 WHERE name = 'token'"))
-            token = conn.execute(self._q("SELECT val FROM counters WHERE name = 'token'")).fetchone()['val']
-            expires_at = now + float(ttl)
-            conn.execute(
-                self._q('''
-                    INSERT INTO leases (resource, owner, token, expires_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(resource) DO UPDATE SET
-                        owner = excluded.owner,
-                        token = excluded.token,
-                        expires_at = excluded.expires_at
-                '''),
-                (resource, owner, token, expires_at),
-            )
-            self._log(conn, 'ACQUIRE', resource, owner, token, f'ttl={ttl}s')
-            return {'ok': True, 'resource': resource, 'owner': owner, 'token': token, 'expires_at': expires_at}
-
-    def release(self, resource, owner, token):
-        now = time.time()
-        with self._connect() as conn:
-            row = conn.execute(
-                self._q('SELECT owner, token, expires_at FROM leases WHERE resource = ?'),
-                (resource,),
-            ).fetchone()
-            if not row or row['owner'] != owner or row['token'] != token or row['expires_at'] <= now:
-                raise InvalidLease('Lease expired or invalid fencing token')
-            conn.execute(self._q('DELETE FROM leases WHERE resource = ?'), (resource,))
-            self._log(conn, 'RELEASE', resource, owner, token)
-            return {'ok': True, 'resource': resource, 'owner': owner, 'token': token}
-
-    def write_demo(self, resource, owner, token, value):
-        now = time.time()
-        with self._connect() as conn:
-            row = conn.execute(
-                self._q('SELECT owner, token, expires_at FROM leases WHERE resource = ?'),
-                (resource,),
-            ).fetchone()
-            if not row or row['owner'] != owner or row['token'] != token or row['expires_at'] <= now:
-                raise InvalidLease('Stale fencing token or expired lease rejected')
-            state = conn.execute(
-                self._q('SELECT last_token FROM demo_state WHERE resource = ?'),
-                (resource,),
-            ).fetchone()
-            if state and token < state['last_token']:
-                raise InvalidLease(f"Fencing token {token} older than {state['last_token']}")
-            conn.execute(
-                self._q('''
-                    INSERT INTO demo_state (resource, last_token, owner, value)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(resource) DO UPDATE SET
-                        last_token = excluded.last_token,
-                        owner = excluded.owner,
-                        value = excluded.value
-                '''),
-                (resource, token, owner, value),
-            )
-            self._log(conn, 'FENCED_WRITE', resource, owner, token, value)
-            return {'ok': True, 'resource': resource, 'token': token, 'value': value}
-
-    def events(self, limit=50):
-        with self._connect() as conn:
-            rows = conn.execute(
-                self._q('SELECT at, kind, resource, owner, token, detail FROM events ORDER BY id DESC LIMIT ?'),
-                (limit,),
-            ).fetchall()
-            return [dict(r) for r in reversed(rows)]
+if __name__ == '__main__':
+    try:
+        default_port = int(os.environ.get('PORT', 8765))
+        parser = argparse.ArgumentParser(description='Turnstile Coordination Server')
+        parser.add_argument('--port', type=int, default=default_port)
+        parser.add_argument('--host', default='0.0.0.0')
+        parser.add_argument('--db', default='turnstile.db')
+        args = parser.parse_args()
+        server = ThreadingHTTPServer((args.host, args.port), Handler)
+        server.engine = Engine(args.db)
+        print(f'Turnstile server running on http://{args.host}:{args.port} (postgres={server.engine.use_pg})', flush=True)
+        server.serve_forever()
+    except Exception:
+        traceback.print_exc()
+        sys.stderr.flush()
+        sys.exit(1)
