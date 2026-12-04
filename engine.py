@@ -21,18 +21,15 @@ class Engine:
             self._psycopg = psycopg
             self._dict_row = dict_row
         else:
+            self.db_path = db_path
+        self._init_db()
+
     def _connect(self):
         if self.use_pg:
             url = self.db_url
             if 'sslmode=' not in url:
                 url += ('&' if '?' in url else '?') + 'sslmode=require'
             return self._psycopg.connect(url, row_factory=self._dict_row, autocommit=True)
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA journal_mode=WAL')
-        return conn
-        if self.use_pg:
-            return self._psycopg.connect(self.db_url, row_factory=self._dict_row)
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA journal_mode=WAL')
