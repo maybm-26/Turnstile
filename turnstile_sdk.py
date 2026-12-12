@@ -1,74 +1,74 @@
-import json
-import urllib.error
-import urllib.request
 from contextlib import contextmanager
+from functools import wraps
+import inspect
+import json
+import os
+from urllib import error, request
 
 
-class TurnstileError(Exception):
+class TurnstileBusy(Exception):
     pass
 
 
-class ResourceBusyError(TurnstileError):
-    """Raised when another worker or AI agent holds an active lease."""
-
-
-class InvalidLeaseError(TurnstileError):
-    """Raised when a lease has expired or the fencing token is stale."""
-
-
 class TurnstileClient:
-    def __init__(self, base_url="http://127.0.0.1:8765", api_key=None, timeout=5.0):
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        self.timeout = timeout
+    def __init__(self, base_url='http://127.0.0.1:8765', api_key=None):
+        self.base_url = base_url.rstrip('/')
+        self.api_key = api_key if api_key is not None else os.environ.get('TURNSTILE_API_KEY')
 
     def _post(self, path, payload):
-        body = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
+        body = json.dumps(payload).encode('utf-8')
+        headers = {'Content-Type': 'application/json'}
         if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
+            headers['Authorization'] = f'Bearer {self.api_key}'
+        req = request.Request(
+            f'{self.base_url}{path}',
             data=body,
             headers=headers,
-            method="POST",
+            method='POST',
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            try:
-                msg = json.loads(err_body).get("error", err_body)
-            except json.JSONDecodeError:
-                msg = err_body
+            with request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode('utf-8'))
+        except error.HTTPError as exc:
+            detail = exc.read().decode('utf-8')
             if exc.code == 409:
-                if "busy" in msg.lower() or "already leased" in msg.lower():
-                    raise ResourceBusyError(msg) from None
-                raise InvalidLeaseError(msg) from None
-            raise TurnstileError(f"HTTP {exc.code}: {msg}") from None
+                raise TurnstileBusy(detail) from exc
+            raise RuntimeError(f'Turnstile error {exc.code}: {detail}') from exc
 
     def acquire(self, resource, owner, ttl=5.0):
-        return self._post("/acquire", {"resource": resource, "owner": owner, "ttl": ttl})
+        return self._post('/acquire', {'resource': resource, 'owner': owner, 'ttl': ttl})
 
     def release(self, resource, owner, token):
-        return self._post("/release", {"resource": resource, "owner": owner, "token": token})
+        return self._post('/release', {'resource': resource, 'owner': owner, 'token': token})
 
-    def write_fenced(self, resource, owner, token, value):
-        return self._post(
-            "/demo-write",
-            {"resource": resource, "owner": owner, "token": token, "value": value},
-        )
+    def demo_write(self, resource, owner, token, value):
+        return self._post('/demo-write', {'resource': resource, 'owner': owner, 'token': token, 'value': value})
 
     @contextmanager
     def lock(self, resource, owner, ttl=5.0):
-        lease = self.acquire(resource=resource, owner=owner, ttl=ttl)
-        token = lease["token"]
+        lease = self.acquire(resource, owner, ttl=ttl)
         try:
-            yield token
+            yield lease
         finally:
             try:
-                self.release(resource=resource, owner=owner, token=token)
-            except InvalidLeaseError:
+                self.release(resource, owner, lease['token'])
+            except Exception:
                 pass
+
+    def guard(self, resource, owner='agent-worker', ttl=10.0):
+        """1-line decorator for LangGraph, CrewAI, or MCP write tools.
+        Supports dynamic keys from function arguments, e.g. resource='stripe:refund:{customer_id}'
+        """
+        def decorator(fn):
+            sig = inspect.signature(fn)
+
+            @wraps(fn)
+            def wrapper(*args, **kwargs):
+                bound = sig.bind_partial(*args, **kwargs)
+                bound.apply_defaults()
+                res_key = resource.format(**bound.arguments)
+                with self.lock(res_key, owner=owner, ttl=ttl):
+                    return fn(*args, **kwargs)
+
+            return wrapper
+        return decorator
