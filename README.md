@@ -20,6 +20,11 @@ https://github.com/maybm-26/Turnstile/raw/main/Screen%20Recording%202026-11-19%2
 
 ## 60-Second Quickstart
 
+### Install the Python SDK
+```bash
+pip install turnstile-sdk
+```
+
 ### 1. Start the Turnstile Server
 ```bash
 python server.py
