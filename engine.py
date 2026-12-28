@@ -5,14 +5,18 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
+
 class Busy(Exception):
     pass
+
 
 class InvalidLease(Exception):
     pass
 
+
 class QuotaExceeded(Exception):
     pass
+
 
 class Engine:
     def __init__(self, db_path='turnstile.db'):
@@ -239,26 +243,3 @@ class Engine:
                 (tenant_id, resource),
             ).fetchone()
             if state and token < state['last_token']:
-                raise InvalidLease(f"Fencing token {token} older than {state['last_token']}")
-            conn.execute(
-                self._q('''
-                    INSERT INTO demo_state_v2 (tenant_id, resource, last_token, owner, value)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(tenant_id, resource) DO UPDATE SET
-                        last_token = excluded.last_token,
-                        owner = excluded.owner,
-                        value = excluded.value
-                '''),
-                (tenant_id, resource, token, owner, value),
-            )
-            self._log(conn, tenant_id, 'FENCED_WRITE', resource, owner, token, value)
-            return {'ok': True, 'workspace_id': tenant_id, 'resource': resource, 'token': token, 'value': value}
-
-    def events(self, limit=50, tenant_id='demo'):
-        with self._tx() as conn:
-            rows = conn.execute(
-                self._q('SELECT at, kind, resource, owner, token, detail FROM events_v2 WHERE tenant_id = ? ORDER BY id DESC LIMIT ?'),
-                (tenant_id, limit),
-            ).fetchall()
-            return [dict(r) for r in reversed(rows)]
-
