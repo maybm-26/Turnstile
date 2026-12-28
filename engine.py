@@ -242,4 +242,4 @@ class Engine:
                 self._q(f'SELECT last_token FROM demo_state_v2 WHERE tenant_id = ? AND resource = ?{self._for_update()}'),
                 (tenant_id, resource),
             ).fetchone()
-            if state and token < state['last_token']:
+            if state and not (token >= state['last_token']):
