@@ -1,16 +1,18 @@
+import hashlib
 import os
+import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
 
-
 class Busy(Exception):
     pass
-
 
 class InvalidLease(Exception):
     pass
 
+class QuotaExceeded(Exception):
+    pass
 
 class Engine:
     def __init__(self, db_path='turnstile.db'):
@@ -57,14 +59,30 @@ class Engine:
     def _for_update(self):
         return ' FOR UPDATE' if self.use_pg else ''
 
+    def _hash_key(self, raw_key):
+        return hashlib.sha256(raw_key.encode('utf-8')).hexdigest()
+
     def _init_db(self):
         with self._tx() as conn:
             conn.execute('''
-                CREATE TABLE IF NOT EXISTS leases (
-                    resource TEXT PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS workspaces (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    key_hash TEXT UNIQUE NOT NULL,
+                    plan TEXT NOT NULL DEFAULT 'free',
+                    monthly_limit INTEGER NOT NULL DEFAULT 1000,
+                    locks_used INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                )
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS leases_v2 (
+                    tenant_id TEXT NOT NULL,
+                    resource TEXT NOT NULL,
                     owner TEXT NOT NULL,
                     token INTEGER NOT NULL,
-                    expires_at REAL NOT NULL
+                    expires_at REAL NOT NULL,
+                    PRIMARY KEY (tenant_id, resource)
                 )
             ''')
             conn.execute('''
@@ -78,8 +96,9 @@ class Engine:
                 ON CONFLICT(name) DO NOTHING
             '''))
             conn.execute('''
-                CREATE TABLE IF NOT EXISTS events (
+                CREATE TABLE IF NOT EXISTS events_v2 (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id TEXT NOT NULL,
                     at REAL NOT NULL,
                     kind TEXT NOT NULL,
                     resource TEXT NOT NULL,
@@ -88,8 +107,9 @@ class Engine:
                     detail TEXT
                 )
             ''' if not self.use_pg else '''
-                CREATE TABLE IF NOT EXISTS events (
+                CREATE TABLE IF NOT EXISTS events_v2 (
                     id SERIAL PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
                     at DOUBLE PRECISION NOT NULL,
                     kind TEXT NOT NULL,
                     resource TEXT NOT NULL,
@@ -99,30 +119,78 @@ class Engine:
                 )
             ''')
             conn.execute('''
-                CREATE TABLE IF NOT EXISTS demo_state (
-                    resource TEXT PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS demo_state_v2 (
+                    tenant_id TEXT NOT NULL,
+                    resource TEXT NOT NULL,
                     last_token INTEGER NOT NULL,
                     owner TEXT NOT NULL,
-                    value TEXT NOT NULL
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, resource)
                 )
             ''')
 
-    def _log(self, conn, kind, resource, owner, token=None, detail=''):
+    def create_workspace(self, name):
+        clean_name = (name or 'default-workspace').strip()[:60]
+        tenant_id = 'ws_' + secrets.token_hex(6)
+        raw_key = 'ts_live_' + secrets.token_urlsafe(24)
+        key_hash = self._hash_key(raw_key)
+        with self._tx() as conn:
+            conn.execute(
+                self._q('''
+                    INSERT INTO workspaces (id, name, key_hash, plan, monthly_limit, locks_used, created_at)
+                    VALUES (?, ?, ?, 'free', 1000, 0, ?)
+                '''),
+                (tenant_id, clean_name, key_hash, time.time()),
+            )
+        return {
+            'ok': True,
+            'workspace_id': tenant_id,
+            'name': clean_name,
+            'api_key': raw_key,
+            'plan': 'free',
+            'monthly_limit': 1000,
+        }
+
+    def resolve_workspace(self, raw_key):
+        if not raw_key:
+            return None
+        key_hash = self._hash_key(raw_key)
+        with self._tx() as conn:
+            row = conn.execute(
+                self._q('SELECT id, name, plan, monthly_limit, locks_used FROM workspaces WHERE key_hash = ?'),
+                (key_hash,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def _log(self, conn, tenant_id, kind, resource, owner, token=None, detail=''):
         conn.execute(
-            self._q('INSERT INTO events (at, kind, resource, owner, token, detail) VALUES (?, ?, ?, ?, ?, ?)'),
-            (time.time(), kind, resource, owner, token, detail),
+            self._q('INSERT INTO events_v2 (tenant_id, at, kind, resource, owner, token, detail) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+            (tenant_id, time.time(), kind, resource, owner, token, detail),
         )
 
-    def record_blocked(self, resource, owner, token=None, reason=''):
+    def record_blocked(self, resource, owner, token=None, reason='', tenant_id='demo'):
         with self._tx() as conn:
-            self._log(conn, 'BLOCKED', resource, owner, token, reason)
+            self._log(conn, tenant_id, 'BLOCKED', resource, owner, token, reason)
 
-    def acquire(self, resource, owner, ttl=5.0):
+    def acquire(self, resource, owner, ttl=5.0, tenant_id='demo'):
         with self._tx() as conn:
+            if tenant_id != 'demo':
+                ws = conn.execute(
+                    self._q(f'SELECT plan, monthly_limit, locks_used FROM workspaces WHERE id = ?{self._for_update()}'),
+                    (tenant_id,),
+                ).fetchone()
+                if ws and ws['locks_used'] >= ws['monthly_limit']:
+                    raise QuotaExceeded(f"Monthly free limit ({ws['monthly_limit']} locks) reached. Upgrade to Turnstile Pro.")
+                if ws:
+                    conn.execute(
+                        self._q('UPDATE workspaces SET locks_used = locks_used + 1 WHERE id = ?'),
+                        (tenant_id,),
+                    )
+
             now = time.time()
             row = conn.execute(
-                self._q(f'SELECT owner, token, expires_at FROM leases WHERE resource = ?{self._for_update()}'),
-                (resource,),
+                self._q(f'SELECT owner, token, expires_at FROM leases_v2 WHERE tenant_id = ? AND resource = ?{self._for_update()}'),
+                (tenant_id, resource),
             ).fetchone()
             if row and row['expires_at'] > now and row['owner'] != owner:
                 raise Busy(f"Resource '{resource}' is already leased by '{row['owner']}'")
@@ -132,64 +200,42 @@ class Engine:
             expires_at = now + float(ttl)
             conn.execute(
                 self._q('''
-                    INSERT INTO leases (resource, owner, token, expires_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(resource) DO UPDATE SET
+                    INSERT INTO leases_v2 (tenant_id, resource, owner, token, expires_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, resource) DO UPDATE SET
                         owner = excluded.owner,
                         token = excluded.token,
                         expires_at = excluded.expires_at
                 '''),
-                (resource, owner, token, expires_at),
+                (tenant_id, resource, owner, token, expires_at),
             )
-            self._log(conn, 'ACQUIRE', resource, owner, token, f'ttl={ttl}s')
-            return {'ok': True, 'resource': resource, 'owner': owner, 'token': token, 'expires_at': expires_at}
+            self._log(conn, tenant_id, 'ACQUIRE', resource, owner, token, f'ttl={ttl}s')
+            return {'ok': True, 'workspace_id': tenant_id, 'resource': resource, 'owner': owner, 'token': token, 'expires_at': expires_at}
 
-    def release(self, resource, owner, token):
+    def release(self, resource, owner, token, tenant_id='demo'):
         with self._tx() as conn:
             now = time.time()
             row = conn.execute(
-                self._q(f'SELECT owner, token, expires_at FROM leases WHERE resource = ?{self._for_update()}'),
-                (resource,),
+                self._q(f'SELECT owner, token, expires_at FROM leases_v2 WHERE tenant_id = ? AND resource = ?{self._for_update()}'),
+                (tenant_id, resource),
             ).fetchone()
             if not row or row['owner'] != owner or row['token'] != token or row['expires_at'] <= now:
                 raise InvalidLease('Lease expired or invalid fencing token')
-            conn.execute(self._q('DELETE FROM leases WHERE resource = ?'), (resource,))
-            self._log(conn, 'RELEASE', resource, owner, token)
-            return {'ok': True, 'resource': resource, 'owner': owner, 'token': token}
+            conn.execute(self._q('DELETE FROM leases_v2 WHERE tenant_id = ? AND resource = ?'), (tenant_id, resource))
+            self._log(conn, tenant_id, 'RELEASE', resource, owner, token)
+            return {'ok': True, 'workspace_id': tenant_id, 'resource': resource, 'owner': owner, 'token': token}
 
-    def write_demo(self, resource, owner, token, value):
+    def write_demo(self, resource, owner, token, value, tenant_id='demo'):
         with self._tx() as conn:
             now = time.time()
             row = conn.execute(
-                self._q(f'SELECT owner, token, expires_at FROM leases WHERE resource = ?{self._for_update()}'),
-                (resource,),
+                self._q(f'SELECT owner, token, expires_at FROM leases_v2 WHERE tenant_id = ? AND resource = ?{self._for_update()}'),
+                (tenant_id, resource),
             ).fetchone()
             if not row or row['owner'] != owner or row['token'] != token or row['expires_at'] <= now:
                 raise InvalidLease('Stale fencing token or expired lease rejected')
             state = conn.execute(
-                self._q(f'SELECT last_token FROM demo_state WHERE resource = ?{self._for_update()}'),
-                (resource,),
+                self._q(f'SELECT last_token FROM demo_state_v2 WHERE tenant_id = ? AND resource = ?{self._for_update()}'),
+                (tenant_id, resource),
             ).fetchone()
             if state and token < state['last_token']:
-                raise InvalidLease(f"Fencing token {token} older than {state['last_token']}")
-            conn.execute(
-                self._q('''
-                    INSERT INTO demo_state (resource, last_token, owner, value)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(resource) DO UPDATE SET
-                        last_token = excluded.last_token,
-                        owner = excluded.owner,
-                        value = excluded.value
-                '''),
-                (resource, token, owner, value),
-            )
-            self._log(conn, 'FENCED_WRITE', resource, owner, token, value)
-            return {'ok': True, 'resource': resource, 'token': token, 'value': value}
-
-    def events(self, limit=50):
-        with self._tx() as conn:
-            rows = conn.execute(
-                self._q('SELECT at, kind, resource, owner, token, detail FROM events ORDER BY id DESC LIMIT ?'),
-                (limit,),
-            ).fetchall()
-            return [dict(r) for r in reversed(rows)]
