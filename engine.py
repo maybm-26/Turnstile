@@ -68,7 +68,7 @@ class Engine:
 
     def _init_db(self):
         with self._tx() as conn:
-            conn.execute('''
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS workspaces (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -78,8 +78,8 @@ class Engine:
                     locks_used INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 )
-            ''')
-            conn.execute('''
+            """)
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS leases_v2 (
                     tenant_id TEXT NOT NULL,
                     resource TEXT NOT NULL,
@@ -88,18 +88,18 @@ class Engine:
                     expires_at REAL NOT NULL,
                     PRIMARY KEY (tenant_id, resource)
                 )
-            ''')
-            conn.execute('''
+            """)
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS counters (
                     name TEXT PRIMARY KEY,
                     val INTEGER NOT NULL
                 )
-            ''')
-            conn.execute(self._q('''
+            """)
+            conn.execute(self._q("""
                 INSERT INTO counters (name, val) VALUES ('token', 0)
                 ON CONFLICT(name) DO NOTHING
-            '''))
-            conn.execute('''
+            """))
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS events_v2 (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     tenant_id TEXT NOT NULL,
@@ -110,7 +110,7 @@ class Engine:
                     token INTEGER,
                     detail TEXT
                 )
-            ''' if not self.use_pg else '''
+            """ if not self.use_pg else """
                 CREATE TABLE IF NOT EXISTS events_v2 (
                     id SERIAL PRIMARY KEY,
                     tenant_id TEXT NOT NULL,
@@ -121,8 +121,8 @@ class Engine:
                     token INTEGER,
                     detail TEXT
                 )
-            ''')
-            conn.execute('''
+            """)
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS demo_state_v2 (
                     tenant_id TEXT NOT NULL,
                     resource TEXT NOT NULL,
@@ -131,7 +131,7 @@ class Engine:
                     value TEXT NOT NULL,
                     PRIMARY KEY (tenant_id, resource)
                 )
-            ''')
+            """)
 
     def create_workspace(self, name):
         clean_name = (name or 'default-workspace').strip()[:60]
@@ -140,10 +140,10 @@ class Engine:
         key_hash = self._hash_key(raw_key)
         with self._tx() as conn:
             conn.execute(
-                self._q('''
+                self._q("""
                     INSERT INTO workspaces (id, name, key_hash, plan, monthly_limit, locks_used, created_at)
                     VALUES (?, ?, ?, 'free', 1000, 0, ?)
-                '''),
+                """),
                 (tenant_id, clean_name, key_hash, time.time()),
             )
         return {
@@ -203,14 +203,14 @@ class Engine:
             ).fetchone()['val']
             expires_at = now + float(ttl)
             conn.execute(
-                self._q('''
+                self._q("""
                     INSERT INTO leases_v2 (tenant_id, resource, owner, token, expires_at)
                     VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(tenant_id, resource) DO UPDATE SET
                         owner = excluded.owner,
                         token = excluded.token,
                         expires_at = excluded.expires_at
-                '''),
+                """),
                 (tenant_id, resource, owner, token, expires_at),
             )
             self._log(conn, tenant_id, 'ACQUIRE', resource, owner, token, f'ttl={ttl}s')
