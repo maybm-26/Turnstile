@@ -3,37 +3,70 @@ from functools import wraps
 import inspect
 import json
 import os
-from urllib import error, request
+import urllib.error
+import urllib.request
 
 
-class TurnstileBusy(Exception):
+class TurnstileError(Exception):
+    pass
+
+
+class TurnstileBusy(TurnstileError):
+    pass
+
+
+class TurnstileStaleToken(TurnstileError):
+    pass
+
+
+class TurnstileQuotaExceeded(TurnstileError):
+    pass
+
+
+class TurnstileAuthError(TurnstileError):
     pass
 
 
 class TurnstileClient:
-    def __init__(self, base_url='http://127.0.0.1:8765', api_key=None):
+    def __init__(self, base_url='https://onrender.com', api_key=None, timeout=10.0):
         self.base_url = base_url.rstrip('/')
-        self.api_key = api_key if api_key is not None else os.environ.get('TURNSTILE_API_KEY')
+        self.api_key = (api_key if api_key is not None else os.environ.get('TURNSTILE_API_KEY', '')).strip()
+        self.timeout = timeout
 
-    def _post(self, path, payload):
-        body = json.dumps(payload).encode('utf-8')
+    def _headers(self):
         headers = {'Content-Type': 'application/json'}
         if self.api_key:
             headers['Authorization'] = f'Bearer {self.api_key}'
-        req = request.Request(
+        return headers
+
+    def _post(self, path, payload):
+        req = urllib.request.Request(
             f'{self.base_url}{path}',
-            data=body,
-            headers=headers,
+            data=json.dumps(payload).encode('utf-8'),
+            headers=self._headers(),
             method='POST',
         )
         try:
-            with request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode('utf-8'))
-        except error.HTTPError as exc:
-            detail = exc.read().decode('utf-8')
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode('utf-8')
+            msg = json.loads(body).get('error', body) if body else str(exc)
+            if exc.code == 401:
+                raise TurnstileAuthError(msg) from exc
+            if exc.code == 402:
+                raise TurnstileQuotaExceeded(msg) from exc
             if exc.code == 409:
-                raise TurnstileBusy(detail) from exc
-            raise RuntimeError(f'Turnstile error {exc.code}: {detail}') from exc
+                if 'stale' in msg.lower() or 'expired' in msg.lower() or 'older' in msg.lower():
+                    raise TurnstileStaleToken(msg) from exc
+                raise TurnstileBusy(msg) from exc
+            raise TurnstileError(msg) from exc
+
+    def create_workspace(self, name='default-workspace'):
+        res = self._post('/workspaces', {'name': name})
+        if res.get('api_key'):
+            self.api_key = res['api_key']
+        return res
 
     def acquire(self, resource, owner, ttl=5.0):
         return self._post('/acquire', {'resource': resource, 'owner': owner, 'ttl': ttl})
@@ -52,13 +85,10 @@ class TurnstileClient:
         finally:
             try:
                 self.release(resource, owner, lease['token'])
-            except Exception:
+            except TurnstileError:
                 pass
 
     def guard(self, resource, owner='agent-worker', ttl=10.0):
-        """1-line decorator for LangGraph, CrewAI, or MCP write tools.
-        Supports dynamic keys from function arguments, e.g. resource='stripe:refund:{customer_id}'
-        """
         def decorator(fn):
             sig = inspect.signature(fn)
 
@@ -66,9 +96,10 @@ class TurnstileClient:
             def wrapper(*args, **kwargs):
                 bound = sig.bind_partial(*args, **kwargs)
                 bound.apply_defaults()
-                res_key = resource.format(**bound.arguments)
-                with self.lock(res_key, owner=owner, ttl=ttl):
+                resolved_resource = resource.format(**bound.arguments)
+                with self.lock(resolved_resource, owner=owner, ttl=ttl):
                     return fn(*args, **kwargs)
 
             return wrapper
+
         return decorator
