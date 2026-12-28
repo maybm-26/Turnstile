@@ -1,7 +1,6 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -10,7 +9,7 @@ from engine import Busy, Engine, InvalidLease, QuotaExceeded
 engine = Engine()
 MASTER_API_KEY = os.environ.get('TURNSTILE_API_KEY', '').strip()
 
-DASHBOARD_HTML = '''<!doctype html>
+DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -62,7 +61,7 @@ DASHBOARD_HTML = '''<!doctype html>
 
     <div class="panel">
       <h2>Self-Serve Developer API Key (1,000 Free Locks / Month)</h2>
-      <div class="sub" style="margin-bottom:12px;">Create an isolated workspace key (`ts_live_...`) or paste an existing key to inspect your private agent logs.</div>
+      <div class="sub" style="margin-bottom:12px;">Create an isolated workspace key (ts_live_...) or paste an existing key to inspect your private agent logs.</div>
       <div class="row">
         <input id="ws-name" placeholder="Workspace name (e.g. my-langgraph-app)" />
         <button onclick="createKey()">Generate Free API Key</button>
@@ -144,14 +143,7 @@ DASHBOARD_HTML = '''<!doctype html>
         const tbody = document.getElementById('rows');
         tbody.innerHTML = evs.slice().reverse().map(e => {
           const t = new Date(e.at * 1000).toLocaleTimeString();
-          return `<tr>
-            <td>${t}</td>
-            <td><span class="kind ${e.kind}">${e.kind}</span></td>
-            <td><code>${e.resource}</code></td>
-            <td><code>${e.owner}</code></td>
-            <td>${e.token ? '#' + e.token : '-'}</td>
-            <td>${e.detail || ''}</td>
-          </tr>`;
+          return '<tr><td>' + t + '</td><td><span class="kind ' + e.kind + '">' + e.kind + '</span></td><td><code>' + e.resource + '</code></td><td><code>' + e.owner + '</code></td><td>' + (e.token ? '#' + e.token : '-') + '</td><td>' + (e.detail || '') + '</td></tr>';
         }).join('');
       } catch (err) {}
     }
@@ -174,8 +166,7 @@ DASHBOARD_HTML = '''<!doctype html>
   </script>
 </body>
 </html>
-'''
-
+"""
 def run_collision_demo(tenant_id='demo'):
     res = f'stripe:refund:cust_{int(time.time()) % 10000}'
     lease = engine.acquire(res, 'agent-alpha', ttl=5.0, tenant_id=tenant_id)
@@ -215,3 +206,102 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length', '0'))
         if length == 0:
             return {}
+        return json.loads(self.rfile.read(length).decode('utf-8'))
+
+    def _resolve_context(self):
+        auth = self.headers.get('Authorization', '').strip()
+        token = auth[7:].strip() if auth.startswith('Bearer ') else ''
+        if MASTER_API_KEY and token == MASTER_API_KEY:
+            return 'demo', None, True
+        if token.startswith('ts_live_'):
+            ws = engine.resolve_workspace(token)
+            if not ws:
+                return None, None, False
+            return ws['id'], ws, True
+        if MASTER_API_KEY:
+            return None, None, False
+        return 'demo', None, True
+
+    def log_message(self, fmt, *args):
+        return
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == '/':
+            return self._send_html(DASHBOARD_HTML)
+        if parsed.path == '/health':
+            return self._send_json(200, {'ok': True, 'postgres': engine.use_pg, 'multi_tenant': True})
+        if parsed.path == '/events':
+            tenant_id, ws, ok = self._resolve_context()
+            if not ok:
+                return self._send_json(401, {'ok': False, 'error': 'Invalid API key'})
+            qs = parse_qs(parsed.query)
+            limit = min(int(qs.get('limit', ['50'])[0]), 200)
+            return self._send_json(200, {'ok': True, 'workspace': ws, 'events': engine.events(limit=limit, tenant_id=tenant_id)})
+        return self._send_json(404, {'ok': False, 'error': 'Not found'})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        try:
+            data = self._read_json()
+        except Exception:
+            return self._send_json(400, {'ok': False, 'error': 'Invalid JSON'})
+
+        if parsed.path == '/workspaces':
+            res = engine.create_workspace(data.get('name', 'default-workspace'))
+            return self._send_json(201, res)
+
+        tenant_id, ws, ok = self._resolve_context()
+        if not ok:
+            return self._send_json(401, {'ok': False, 'error': 'Invalid API key'})
+
+        if parsed.path == '/simulate':
+            run_collision_demo(tenant_id=tenant_id)
+            return self._send_json(200, {'ok': True, 'workspace': ws})
+
+        if parsed.path == '/acquire':
+            resource = data.get('resource')
+            owner = data.get('owner')
+            ttl = float(data.get('ttl', 5.0))
+            if not resource or not owner:
+                return self._send_json(400, {'ok': False, 'error': 'resource and owner required'})
+            try:
+                return self._send_json(200, engine.acquire(resource, owner, ttl=ttl, tenant_id=tenant_id))
+            except QuotaExceeded as exc:
+                return self._send_json(402, {'ok': False, 'error': str(exc)})
+            except Busy as exc:
+                engine.record_blocked(resource, owner, reason=str(exc), tenant_id=tenant_id)
+                return self._send_json(409, {'ok': False, 'error': str(exc)})
+
+        if parsed.path == '/release':
+            resource = data.get('resource')
+            owner = data.get('owner')
+            token = data.get('token')
+            if not resource or not owner or token is None:
+                return self._send_json(400, {'ok': False, 'error': 'resource, owner, and token required'})
+            try:
+                return self._send_json(200, engine.release(resource, owner, int(token), tenant_id=tenant_id))
+            except InvalidLease as exc:
+                return self._send_json(409, {'ok': False, 'error': str(exc)})
+
+        if parsed.path == '/demo-write':
+            resource = data.get('resource')
+            owner = data.get('owner')
+            token = data.get('token')
+            value = data.get('value', '')
+            if not resource or not owner or token is None:
+                return self._send_json(400, {'ok': False, 'error': 'resource, owner, and token required'})
+            try:
+                return self._send_json(200, engine.write_demo(resource, owner, int(token), str(value), tenant_id=tenant_id))
+            except InvalidLease as exc:
+                engine.record_blocked(resource, owner, token=int(token), reason=str(exc), tenant_id=tenant_id)
+                return self._send_json(409, {'ok': False, 'error': str(exc)})
+
+        return self._send_json(404, {'ok': False, 'error': 'Not found'})
+
+if __name__ == '__main__':
+    seed_if_empty()
+    port = int(os.environ.get('PORT', '8765'))
+    server = ThreadingHTTPServer(('0.0.0.0', port), Handler)
+    print(f'Turnstile Cloud server running on http://0.0.0:{port} (postgres={engine.use_pg})', flush=True)
+    server.serve_forever()
